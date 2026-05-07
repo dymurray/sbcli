@@ -1,0 +1,20 @@
+sources:
+  - name: commit-and-doc-standards
+    type: git
+    url: https://github.com/mrz1836/go-template
+    ref: master
+    paths:
+      - .github/tech-conventions/commit-branch-conventions.md
+      - .github/tech-conventions/commenting-documentation.md
+
+  - name: coding-conventions
+    type: git
+    url: https://github.com/mrz1836/go-template
+    ref: master
+    paths:
+      - .github/tech-conventions/go-essentials.md
+      - .github/tech-conventions/dependency-management.md
+      - .github/tech-conventions/testing-standards.md
+
+agents:
+  auto_detect: true

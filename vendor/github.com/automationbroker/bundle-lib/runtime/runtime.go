@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	"github.com/automationbroker/bundle-lib/clients"
+	"github.com/automationbroker/bundle-lib/metrics"
 
 	log "github.com/sirupsen/logrus"
 	apicorev1 "k8s.io/api/core/v1"
@@ -105,11 +106,9 @@ func NewRuntime(config Configuration) {
 		log.Error(err.Error())
 		panic(err.Error())
 	}
-
 	// Identify which cluster we're using
 	restclient := k8scli.Client.CoreV1().RESTClient()
 	body, err := restclient.Get().AbsPath("/version/openshift").Do().Raw()
-
 	var cluster coe
 	switch {
 	case err == nil:
@@ -272,8 +271,48 @@ func (p provider) CreateSandbox(podName string,
 		if err != nil {
 			return "", "", err
 		}
-		//Sandbox (i.e Namespace) was created.
+		// Sandbox (i.e Namespace) was created.
 		namespace = ns.ObjectMeta.Name
+
+		// Check to see if there are already namespaces available before
+		// creating ours
+		policies, err := k8scli.Client.NetworkingV1().NetworkPolicies(targets[0]).List(metav1.ListOptions{})
+		if err != nil {
+			return "", "", err
+		}
+
+		// If there are already network policies, let's add one to allow for
+		// communication from the APB pod to the target namespace
+		if len(policies.Items) > 0 {
+			networkPolicy := &networkingv1.NetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: podName,
+				},
+				Spec: networkingv1.NetworkPolicySpec{
+					PodSelector: metav1.LabelSelector{},
+					Ingress: []networkingv1.NetworkPolicyIngressRule{
+						networkingv1.NetworkPolicyIngressRule{
+							From: []networkingv1.NetworkPolicyPeer{
+								networkingv1.NetworkPolicyPeer{
+									NamespaceSelector: metav1.AddLabelToSelector(
+										&metav1.LabelSelector{}, "apb-pod-name", podName),
+								},
+							},
+						},
+					},
+				},
+			}
+
+			log.Debugf("Creating network policy for pod: %v to grant network access to ns: %v", podName, targets[0])
+			_, err = k8scli.Client.NetworkingV1().NetworkPolicies(targets[0]).Create(networkPolicy)
+			if err != nil {
+				log.Errorf("unable to create network policy object - %v", err)
+				return "", "", err
+			}
+			log.Debugf("Successfully created network policy for pod: %v to grant network access to ns: %v", podName, targets[0])
+		} else {
+			log.Info("No network policies found. Assuming things are open, skip network policy creation")
+		}
 	}
 
 	for i, f := range p.preSandboxCreate {
@@ -323,35 +362,10 @@ func (p provider) CreateSandbox(podName string,
 		}
 	}
 
-	// Must create a Network policy to allow for communication from the APB pod to the target namespace.
-	networkPolicy := &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: podName,
-		},
-		Spec: networkingv1.NetworkPolicySpec{
-			PodSelector: metav1.LabelSelector{},
-			Ingress: []networkingv1.NetworkPolicyIngressRule{
-				networkingv1.NetworkPolicyIngressRule{
-					From: []networkingv1.NetworkPolicyPeer{
-						networkingv1.NetworkPolicyPeer{
-							NamespaceSelector: metav1.AddLabelToSelector(&metav1.LabelSelector{}, "apb-pod-name", podName),
-						},
-					},
-				},
-			},
-		},
-	}
+	log.Infof("Successfully created apb sandbox: [ %s ], with %s permissions in namespace [ %s ]", podName, apbRole, namespace)
+	metrics.SandboxCreated()
 
-	log.Debugf("Creating network policy for pod: %v to grant network access to ns: %v", podName, targets[0])
-	_, err = k8scli.Client.NetworkingV1().NetworkPolicies(targets[0]).Create(networkPolicy)
-	if err != nil {
-		log.Errorf("unable to create network policy object - %v", err)
-		return "", "", err
-	}
-	log.Debugf("Successfully created network policy for pod: %v to grant network access to ns: %v", podName, targets[0])
-
-	log.Infof("Successfully created apb sandbox: [ %s ], with %s permissions in namespace %s", podName, apbRole, namespace)
-	log.Info("Running post create sandbox functions if defined.")
+	log.Debug("Running post create sandbox functions if defined.")
 	for i, f := range p.postSandboxCreate {
 		log.Debugf("Running post create sandbox function: %v", i+1)
 		err := f(podName, namespace, targets, apbRole)
@@ -366,6 +380,10 @@ func (p provider) CreateSandbox(podName string,
 }
 
 func validateTargets(targets []string) error {
+	if len(targets) < 1 {
+		return fmt.Errorf("Must supply at least one target namespace")
+	}
+
 	k8scli, err := clients.Kubernetes()
 	if err != nil {
 		return err
@@ -444,14 +462,28 @@ func (p provider) DestroySandbox(podName string,
 		log.Infof("Successfully deleted rolebinding %s, namespace %s", podName, target)
 	}
 
-	log.Debugf("Deleting network policy for pod: %v to grant network access to ns: %v", podName, targets[0])
-	// Must clean up the network policy that allowed communication from the APB pod to the target namespace.
-	err = k8scli.Client.NetworkingV1().NetworkPolicies(targets[0]).Delete(podName, &metav1.DeleteOptions{})
-	if err != nil {
-		log.Errorf("unable to delete the network policy object - %v", err)
-		return
+	if !isNamespaceInTargets(namespace, targets) {
+		policies, err := k8scli.Client.NetworkingV1().NetworkPolicies(targets[0]).List(metav1.ListOptions{})
+		if err != nil {
+			log.Errorf("Something went wrong trying to determine if we have network policies! - %v", err)
+			return
+		}
+
+		// If there are already network policies, we need to clean up the ones we
+		// created to allow communication from the APB pod to the target namespace.
+		if len(policies.Items) > 0 {
+			log.Debugf("Deleting network policy for pod: %v to grant network access to ns: %v", podName, targets[0])
+			// Must clean up the network policy that allowed communication from the APB pod to the target namespace.
+			err = k8scli.Client.NetworkingV1().NetworkPolicies(targets[0]).Delete(podName, &metav1.DeleteOptions{})
+			if err != nil {
+				log.Errorf("unable to delete the network policy object - %v", err)
+				return
+			}
+			log.Debugf("Successfully deleted network policy for pod: %v to grant network access to ns: %v", podName, targets[0])
+		}
 	}
-	log.Debugf("Successfully deleted network policy for pod: %v to grant network access to ns: %v", podName, targets[0])
+
+	metrics.SandboxDeleted()
 
 	log.Debugf("Running post sandbox destroy hooks")
 	for i, f := range p.postSandboxDestroy {
