@@ -49,7 +49,7 @@ func RecoverExtractCredentials(podname, ns, fqname, id string, method JobMethod,
 		log.Errorf("bundle unable to build extracted credentials - %v", err)
 		return err
 	}
-	labels := map[string]string{"apbAction": string(method), "apbName": fqname}
+	labels := map[string]string{"bundleAction": string(method), "bundleName": fqname}
 	err = runtime.Provider.CreateExtractedCredential(id, clusterConfig.Namespace, creds.Credentials, labels)
 	if err != nil {
 		log.Errorf("Bundle unable to save extracted credentials - %v", err)
@@ -84,4 +84,10 @@ func DeleteExtractedCredentials(id string) error {
 // Please use this method with caution.
 func SetExtractedCredentials(id string, creds *ExtractedCredentials) error {
 	return runtime.Provider.CreateExtractedCredential(id, clusterConfig.Namespace, creds.Credentials, nil)
+}
+
+// SetExtractedCredentialsWithLabels - Will set new credentials for an id and add specified labels
+// Please use this method with caution.
+func SetExtractedCredentialsWithLabels(id string, creds *ExtractedCredentials, labels map[string]string) error {
+	return runtime.Provider.CreateExtractedCredential(id, clusterConfig.Namespace, creds.Credentials, labels)
 }
